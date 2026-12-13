@@ -136,6 +136,7 @@ pub fn main(init: std.process.Init) !void {
     var minimal: bool = false;
     var normalize: bool = true;
     var softnodes: bool = false;
+    var uci_chess960: bool = false;
 
     const IS_POTENTIAL_ANDROID_BUILD = comptime blk: {
         const builtin = @import("builtin");
@@ -202,6 +203,7 @@ pub fn main(init: std.process.Init) !void {
             previous_positions.clearRetainingCapacity();
             previous_moves.clearRetainingCapacity();
             board = Board.startpos();
+            board.frc = uci_chess960;
             previous_positions.append(board) catch unreachable;
         } else if (std.ascii.eqlIgnoreCase(command, "setoption") or std.ascii.eqlIgnoreCase(command, "so")) {
             var option_name = parts.next() orelse "";
@@ -258,7 +260,10 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (std.ascii.eqlIgnoreCase("UCI_Chess960", option_name)) {
-                if (parseUCIBool(value)) |b| board.frc = b;
+                if (parseUCIBool(value)) |b| {
+                    uci_chess960 = b;
+                    board.frc = b;
+                }
             }
 
             if (std.ascii.eqlIgnoreCase("NormalizeEval", option_name)) {
@@ -970,6 +975,8 @@ pub fn main(init: std.process.Init) !void {
             } else if (std.ascii.eqlIgnoreCase(sub_command, "startpos")) {
                 board = Board.startpos();
             }
+            // parsing a new position resets frc, so re-apply UCI_Chess960 (X-FEN castling rights like KQkq)
+            if (uci_chess960) board.frc = true;
 
             var move_iter = std.mem.tokenizeAny(u8, pos_iter.rest(), &std.ascii.whitespace);
             var can_reuse = previous_positions.items.len > 0 and board.equal(&previous_positions.items[0]);
