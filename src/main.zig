@@ -79,7 +79,20 @@ fn parseUCIBool(value: []const u8) ?bool {
     return null;
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
+    var exit_code: u8 = 0;
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 16 << 20 },
+        realMain,
+        .{ init, &exit_code },
+    );
+    thread.join();
+    return exit_code;
+}
+
+fn realMain(init: std.process.Init, exit_code: *u8) !void {
+    errdefer exit_code.* = 1;
+
     const io = init.io;
 
     root.init(io);
@@ -931,9 +944,10 @@ pub fn main(init: std.process.Init) !void {
             write("{}\n", .{hce.evalPosition(&board)});
         } else if (std.ascii.eqlIgnoreCase(command, "GenerateRandomDfrcPerft")) {
             var prng = std.Random.DefaultPrng.init(@bitCast(@as(i64, @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds))));
-            var indices: [960 * 960]u20 = undefined;
-            for (&indices, 0..) |*e, i| e.* = @intCast(i);
-            prng.random().shuffle(u20, &indices);
+            const indices = try allocator.alloc(u20, 960 * 960);
+            defer allocator.free(indices);
+            for (indices, 0..) |*e, i| e.* = @intCast(i);
+            prng.random().shuffle(u20, indices);
 
             var group = std.Io.Group.init;
             for (0..1024) |i| {
