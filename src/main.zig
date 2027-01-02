@@ -195,6 +195,9 @@ fn realMain(init: std.process.Init, exit_code: *u8) !void {
             write("option name SoftNodes type check default {}\n", .{softnodes});
             write("option name EnableWeirdTCs type check default {}\n", .{weird_tcs});
             write("option name UCI_ShowWDL type check default {}\n", .{show_wdl});
+            if (root.numa.enabled) {
+                write("option name PinThreads type check default false\n", .{});
+            }
             if (root.tuning.DO_TUNING or root.tuning.DO_FACTORIZED_TUNING) {
                 writeTuningOptions();
             }
@@ -286,6 +289,11 @@ fn realMain(init: std.process.Init, exit_code: *u8) !void {
             }
             if (std.ascii.eqlIgnoreCase("UCI_ShowWDL", option_name) or std.ascii.eqlIgnoreCase("wdl", option_name)) {
                 if (parseUCIBool(value)) |b| show_wdl = b;
+            }
+
+            if (root.numa.enabled and std.ascii.eqlIgnoreCase("PinThreads", option_name)) {
+                if (parseUCIBool(value)) |b| try root.engine.setPinThreads(b);
+                continue;
             }
 
             if (std.ascii.eqlIgnoreCase("SetMax", option_name)) {

@@ -58,12 +58,7 @@ fn SharedStore(comptime T: type) type {
 
         fn init(allocator: std.mem.Allocator) !Self {
             var self: Self = .{};
-            if (root.numa.enabled) {
-                try self.per_node.allocUndefinedToAll();
-                for (self.per_node.items.items) |ptr| {
-                    ptr.reset();
-                }
-            } else {
+            if (!root.numa.enabled) {
                 const ptr = try allocator.create(T);
                 ptr.reset();
                 self.single = ptr;
@@ -80,9 +75,13 @@ fn SharedStore(comptime T: type) type {
             self.per_node.deinit();
         }
 
+        fn allocForThreads(self: *Self, thread_count: usize) !void {
+            try self.per_node.allocForThreads(thread_count);
+        }
+
         fn get(self: *Self, thread_idx: usize) *T {
             if (root.numa.enabled) {
-                return self.per_node.get(numa.nodeForThread(thread_idx)) orelse unreachable;
+                return self.per_node.get(numa.historyGroupForThread(thread_idx)) orelse unreachable;
             }
 
             return self.single orelse unreachable;
@@ -91,7 +90,9 @@ fn SharedStore(comptime T: type) type {
         fn reset(self: *Self) void {
             if (root.numa.enabled) {
                 for (self.per_node.items.items) |ptr| {
-                    ptr.reset();
+                    if (ptr) |p| {
+                        p.reset();
+                    }
                 }
                 return;
             }
@@ -139,10 +140,6 @@ const Thread = struct {
     }
 
     fn loop(self: *Thread) void {
-        numa.bindCurrentThread(self.idx) catch |err| {
-            std.log.debug("failed to bind search thread {} to NUMA node: {}", .{ self.idx, err });
-        };
-
         while (true) {
             self.mutex.lockUncancelable(self.io);
             while (self.action == .sleep) {
@@ -158,6 +155,10 @@ const Thread = struct {
                     self.searcher.startSearch(&self.search_params, self.search_main, self.search_quiet);
                 },
                 .reset => {
+                    numa.bindCurrentThread(self.idx) catch |err| {
+                        std.log.debug("failed to bind search thread {} to NUMA node: {}", .{ self.idx, err });
+                    };
+
                     root.memzero(self.searcher);
                     self.searcher.correction_histories = self.correction_histories;
                     self.searcher.histories.pawn = self.pawn_histories;
@@ -245,7 +246,7 @@ pub const ThreadPool = struct {
         }
     }
 
-    pub fn addThread(self: *ThreadPool) !void {
+    fn addThread(self: *ThreadPool) !void {
         var searcher: *Searcher = undefined;
         if (IS_WINDOWS) {
             searcher = try self.allocator.create(Searcher);
@@ -260,6 +261,7 @@ pub const ThreadPool = struct {
         thread.pawn_histories = self.pawn_histories.get(self.threads.items.len);
         try self.threads.append(self.allocator, thread);
         try self.searchers.append(self.allocator, searcher);
+        if (numa.isActive()) return;
         thread.wake(.reset);
         thread.blockUntilSleep();
     }
@@ -282,37 +284,43 @@ pub const ThreadPool = struct {
     }
 
     pub fn setThreadCount(self: *ThreadPool, count: usize) !void {
+        self.stopSearch();
+        self.waitUntilDoneSearching();
+        self.stop_searching.store(false, .seq_cst);
+        if (root.numa.enabled) {
+            const pinning_changed = numa.updatePinning(count);
+            if (!pinning_changed and count == self.threads.items.len) return;
+            try self.corrhists.allocForThreads(count);
+            try self.pawn_histories.allocForThreads(count);
+            const retained_count = @min(count, self.threads.items.len);
+            for (self.threads.items[0..retained_count]) |t| {
+                t.correction_histories = self.corrhists.get(t.idx);
+                t.pawn_histories = self.pawn_histories.get(t.idx);
+            }
+        }
         while (self.threads.items.len < count) {
             try self.addThread();
         }
         while (self.threads.items.len > count) {
             self.removeThread();
         }
+        if (numa.isActive()) return self.setTTSize(std.mem.sliceAsBytes(self.tt).len >> 20);
+
         const age = self.searchers.items[0].ttage;
         const id = self.searchers.items[0].search_id;
-        for (self.searchers.items, 0..) |s, i| {
+        for (self.searchers.items) |s| {
             s.ttage = age;
             s.search_id = id;
-            s.tt = self.tt;
-            s.correction_histories = self.corrhists.get(i);
-            s.histories.pawn = self.pawn_histories.get(i);
-        }
-        for (self.threads.items, 0..) |t, i| {
-            t.tt = self.tt;
-            t.correction_histories = self.corrhists.get(i);
-            t.pawn_histories = self.pawn_histories.get(i);
         }
     }
 
     pub fn setTTSize(self: *ThreadPool, size_mb: usize) !void {
         if (self.tt.len > 0) {
             self.allocator.free(self.tt);
+            self.tt = &.{};
         }
         self.tt = try allocTT(self.allocator, size_mb * (1024 * 1024));
 
-        for (self.searchers.items) |s| {
-            s.tt = self.tt;
-        }
         for (self.threads.items) |t| {
             t.tt = self.tt;
         }

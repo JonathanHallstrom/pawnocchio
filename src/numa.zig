@@ -40,7 +40,25 @@ const metadata_allocator = std.heap.smp_allocator;
 
 var cpu_masks: std.ArrayList(std.os.linux.cpu_set_t) = .empty;
 var node_ids: std.ArrayList(usize) = .empty;
+var domains: std.ArrayList(Domain) = .empty;
+var thread_domains: std.ArrayList(usize) = .empty;
+var use_domains = false;
+var force_domains = false;
 var active = false;
+
+const HISTORY_GROUP_SIZE: usize = 32;
+
+const Domain = struct {
+    node_idx: usize,
+    idx_in_node: usize,
+    mask: std.os.linux.cpu_set_t = @splat(0),
+    cpu_count: usize = 0,
+    assigned_threads: usize = 0,
+
+    fn lessThan(_: void, lhs: Domain, rhs: Domain) bool {
+        return lhs.idx_in_node < rhs.idx_in_node;
+    }
+};
 
 fn allocOnNode(comptime T: type, node: usize) !*T {
     if (!enabled) {
@@ -61,13 +79,15 @@ fn freeOnNode(comptime T: type, ptr: *T) void {
 
 pub fn PerNode(comptime T: type) type {
     return struct {
-        items: std.ArrayList(*T) = .empty,
+        items: std.ArrayList(?*T) = .empty,
 
         const Self = @This();
 
         pub fn deinit(self: *Self) void {
             for (self.items.items) |ptr| {
-                freeOnNode(T, ptr);
+                if (ptr) |p| {
+                    freeOnNode(T, p);
+                }
             }
             self.items.deinit(metadata_allocator);
             self.* = .{};
@@ -89,17 +109,21 @@ pub fn PerNode(comptime T: type) type {
             return self.items.items[node % self.items.items.len];
         }
 
-        pub fn allocUndefinedToAll(self: *Self) !void {
-            std.debug.assert(self.items.items.len == 0);
-            if (!isActive()) {
-                return;
-            }
+        pub fn allocForThreads(self: *Self, thread_count: usize) !void {
+            std.debug.assert(isActive());
+            self.deinit();
+            for (0..thread_count) |thread_idx| {
+                const group_idx = historyGroupForThread(thread_idx);
+                if (group_idx >= self.items.items.len) {
+                    try self.items.appendNTimes(metadata_allocator, null, group_idx + 1 - self.items.items.len);
+                }
+                if (self.items.items[group_idx] != null) {
+                    continue;
+                }
 
-            errdefer self.deinit();
-
-            try self.items.ensureTotalCapacity(metadata_allocator, nodeCount());
-            for (0..nodeCount()) |node_idx| {
-                self.items.appendAssumeCapacity(try allocOnNode(T, osNodeId(node_idx)));
+                const ptr = try allocOnNode(T, osNodeId(nodeForThread(thread_idx)));
+                firstTouch(maskForThread(thread_idx), root.asBytes(ptr), null);
+                self.items.items[group_idx] = ptr;
             }
         }
 
@@ -111,43 +135,44 @@ pub fn PerNode(comptime T: type) type {
 
             errdefer self.deinit();
 
-            const source_bytes: [*]const u8 = @ptrCast(source);
-
             try self.items.ensureTotalCapacity(metadata_allocator, nodeCount());
             for (0..nodeCount()) |node_idx| {
                 const ptr = try allocOnNode(T, osNodeId(node_idx));
-                errdefer freeOnNode(T, ptr);
-
-                const dst_bytes: [*]u8 = @ptrCast(ptr);
-                memcpyFirstTouchAware(node_idx, dst_bytes, source_bytes, @sizeOf(T));
+                firstTouch(&cpu_masks.items[node_idx], root.asBytes(ptr), root.asBytes(source));
                 self.items.appendAssumeCapacity(ptr);
             }
         }
     };
 }
 
-fn memcpyFirstTouchAware(node_idx: usize, dst: [*]u8, src: [*]const u8, n: usize) void {
-    const Ctx = struct {
-        node_idx: usize,
-        dst: [*]u8,
-        src: [*]const u8,
-        n: usize,
-        fn worker(ctx: @This()) void {
-            std.os.linux.sched_setaffinity(0, &cpu_masks.items[ctx.node_idx]) catch {};
-            @memcpy(ctx.dst[0..ctx.n], ctx.src[0..ctx.n]);
-        }
-    };
+const MADV_COLLAPSE: u32 = 25;
 
-    const t = std.Thread.spawn(.{}, Ctx.worker, .{Ctx{
-        .node_idx = node_idx,
-        .dst = dst,
-        .src = src,
-        .n = n,
-    }}) catch {
-        @memcpy(dst[0..n], src[0..n]);
-        return;
+fn firstTouch(mask: *const std.os.linux.cpu_set_t, dst: []u8, src: ?[]const u8) void {
+    const worker = struct {
+        fn impl(mask_: ?*const std.os.linux.cpu_set_t, dst_: []u8, src_: ?[]const u8) void {
+            if (mask_) |m| {
+                std.os.linux.sched_setaffinity(0, m) catch {};
+            }
+            if (src_) |bytes| {
+                root.memcpy(dst_, bytes);
+            } else {
+                root.memzero(dst_);
+            }
+            std.posix.madvise(@alignCast(dst_.ptr), dst_.len, MADV_COLLAPSE) catch {};
+        }
+    }.impl;
+
+    const t = std.Thread.spawn(.{}, worker, .{ mask, dst, src }) catch {
+        return worker(null, dst, src);
     };
     t.join();
+}
+
+fn l3Id(cpu: usize) ?u32 {
+    var buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/sys/devices/system/cpu/cpu{d}/cache/index3/id", .{cpu}) catch return null;
+    const contents = std.Io.Dir.cwd().readFile(root.io, path, buf[path.len..]) catch return null;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, contents, &std.ascii.whitespace), 10) catch null;
 }
 
 pub fn init() !void {
@@ -165,6 +190,12 @@ pub fn init() !void {
 
     errdefer deinit();
 
+    var process_mask: std.os.linux.cpu_set_t = undefined;
+    if (std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &process_mask) != 0) {
+        process_mask = @splat(std.math.maxInt(usize));
+    }
+
+    var cpu_count: usize = 0;
     for (0..@intCast(max_node + 1)) |node| {
         const cpu_mask = c.numa_allocate_cpumask() orelse return error.OutOfMemory;
         defer c.numa_bitmask_free(cpu_mask);
@@ -173,8 +204,9 @@ pub fn init() !void {
             return error.NumaCpuQueryFailed;
         }
 
-        var set: std.os.linux.cpu_set_t = std.mem.zeroes(std.os.linux.cpu_set_t);
-        var has_cpus = false;
+        var set: std.os.linux.cpu_set_t = @splat(0);
+        var l3_masks: std.array_hash_map.Auto(?u32, std.os.linux.cpu_set_t) = .empty;
+        defer l3_masks.deinit(metadata_allocator);
         for (0..cpu_mask.*.size) |cpu| {
             if (c.numa_bitmask_isbitset(cpu_mask, @intCast(cpu)) == 0) {
                 continue;
@@ -185,13 +217,32 @@ pub fn init() !void {
             if (idx >= set.len) {
                 continue;
             }
-            has_cpus = true;
-            const bit = cpu % word_bits;
-            set[idx] |= @as(usize, 1) << @intCast(bit);
+            const bit = @as(usize, 1) << @intCast(cpu % word_bits);
+            if (process_mask[idx] & bit == 0) {
+                continue;
+            }
+            cpu_count += 1;
+            set[idx] |= bit;
+
+            const entry = try l3_masks.getOrPutValue(metadata_allocator, l3Id(cpu), @splat(0));
+            entry.value_ptr[idx] |= bit;
         }
 
-        if (!has_cpus) {
+        if (l3_masks.count() == 0) {
             continue;
+        }
+        const first_domain_idx = domains.items.len;
+        for (l3_masks.values()) |mask| {
+            const l3_cpu_count = std.os.linux.CPU_COUNT(mask);
+            if (domains.items.len == first_domain_idx or domains.last().?.cpu_count + l3_cpu_count > HISTORY_GROUP_SIZE) {
+                try domains.append(metadata_allocator, .{
+                    .node_idx = node_ids.items.len,
+                    .idx_in_node = domains.items.len - first_domain_idx,
+                });
+            }
+            const domain = domains.lastPtr().?;
+            for (&domain.mask, mask) |*dst, src| dst.* |= src;
+            domain.cpu_count += l3_cpu_count;
         }
         try node_ids.append(metadata_allocator, node);
         try cpu_masks.append(metadata_allocator, set);
@@ -199,6 +250,20 @@ pub fn init() !void {
 
     if (cpu_masks.items.len == 0) {
         return error.NoActiveNumaNodes;
+    }
+
+    std.mem.sort(Domain, domains.items, {}, Domain.lessThan);
+    try thread_domains.resize(metadata_allocator, cpu_count);
+    for (thread_domains.items) |*slot| {
+        var best_idx: usize = 0;
+        for (domains.items, 0..) |*candidate, i| {
+            const best = &domains.items[best_idx];
+            if (candidate.assigned_threads * best.cpu_count < best.assigned_threads * candidate.cpu_count) {
+                best_idx = i;
+            }
+        }
+        domains.items[best_idx].assigned_threads += 1;
+        slot.* = best_idx;
     }
 
     active = true;
@@ -213,6 +278,10 @@ pub fn deinit() void {
     node_ids = .empty;
     cpu_masks.deinit(metadata_allocator);
     cpu_masks = .empty;
+    domains.deinit(metadata_allocator);
+    domains = .empty;
+    thread_domains.deinit(metadata_allocator);
+    thread_domains = .empty;
     active = false;
 }
 
@@ -232,12 +301,47 @@ pub fn nodeCount() usize {
     return cpu_masks.items.len;
 }
 
+pub fn setPinThreads(pin: bool) void {
+    force_domains = pin;
+}
+
+pub fn updatePinning(thread_count: usize) bool {
+    if (!isActive()) {
+        return false;
+    }
+
+    const prev = use_domains;
+    use_domains = force_domains or thread_count * 2 >= thread_domains.items.len;
+    return use_domains != prev;
+}
+
+fn domainForThread(thread_idx: usize) usize {
+    return thread_domains.items[thread_idx % thread_domains.items.len];
+}
+
+fn cpuGroupForThread(thread_idx: usize) usize {
+    return if (use_domains) domainForThread(thread_idx) else nodeForThread(thread_idx);
+}
+
+pub fn historyGroupForThread(thread_idx: usize) usize {
+    const cpu_group = cpuGroupForThread(thread_idx);
+    var local_thread_idx: usize = 0;
+    for (0..thread_idx) |i| local_thread_idx += @intFromBool(cpuGroupForThread(i) == cpu_group);
+    const cpu_group_count = if (use_domains) domains.items.len else nodeCount();
+    return cpu_group + cpu_group_count * (local_thread_idx / HISTORY_GROUP_SIZE);
+}
+
+fn maskForThread(thread_idx: usize) *const std.os.linux.cpu_set_t {
+    if (use_domains) return &domains.items[domainForThread(thread_idx)].mask;
+    return &cpu_masks.items[nodeForThread(thread_idx)];
+}
+
 pub fn nodeForThread(thread_idx: usize) usize {
     if (!isActive()) {
         return 0;
     }
 
-    return thread_idx % cpu_masks.items.len;
+    return domains.items[domainForThread(thread_idx)].node_idx;
 }
 
 fn osNodeId(node_idx: usize) usize {
@@ -251,5 +355,5 @@ fn osNodeId(node_idx: usize) usize {
 pub fn bindCurrentThread(thread_idx: usize) !void {
     if (comptime !enabled) return;
     if (!isActive()) return;
-    try std.os.linux.sched_setaffinity(0, &cpu_masks.items[nodeForThread(thread_idx)]);
+    try std.os.linux.sched_setaffinity(0, maskForThread(thread_idx));
 }

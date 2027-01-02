@@ -472,6 +472,11 @@ pub fn setThreadCount(thread_count: usize) !void {
     try thread_pool.setThreadCount(thread_count);
 }
 
+pub fn setPinThreads(pin: bool) !void {
+    numa.setPinThreads(pin);
+    try thread_pool.setThreadCount(thread_pool.threads.items.len);
+}
+
 pub fn startSearch(settings: ThreadPool.SearchSettings) void {
     thread_pool.startSearch(settings.search_params, settings.quiet);
 }

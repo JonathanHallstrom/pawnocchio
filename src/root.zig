@@ -984,3 +984,48 @@ pub inline fn asBytes(pointer: anytype) AsBytes(@TypeOf(pointer)) {
 pub inline fn memzero(pointer: anytype) void {
     memset(u8, asBytes(pointer), 0);
 }
+
+pub inline fn memcpy(noalias dst: []u8, noalias src: []const u8) void {
+    assert(dst.len == src.len);
+    var i: usize = 0;
+    const VEC_BYTES = simd.vecSize(u8);
+
+    const n = dst.len;
+
+    if (n < VEC_BYTES) {
+        @branchHint(.unlikely);
+        @memcpy(dst, src);
+        return;
+    }
+
+    while (i + VEC_BYTES < n) : (i += VEC_BYTES) {
+        dst[i..][0..VEC_BYTES].* = src[i..][0..VEC_BYTES].*;
+        unrollBarrier();
+    }
+    dst[n - VEC_BYTES ..][0..VEC_BYTES].* = src[n - VEC_BYTES ..][0..VEC_BYTES].*;
+}
+
+test memcpy {
+    const PAGE_SIZE = std.heap.page_size_max;
+    const dst = try std.testing.allocator.alloc(u8, PAGE_SIZE + (1 << 16));
+    defer std.testing.allocator.free(dst);
+    const src = try std.testing.allocator.alloc(u8, 1 << 16);
+    defer std.testing.allocator.free(src);
+
+    const TRIALS = 1024;
+    var prng = std.Random.DefaultPrng.init(std.testing.random_seed);
+    prng.random().bytes(src);
+    for (0..TRIALS) |_| {
+        const l = prng.random().int(u16) >> prng.random().int(u4);
+        const v = prng.random().int(u8);
+        const off = prng.random().uintLessThan(usize, PAGE_SIZE);
+
+        memset(u8, dst, v);
+        const actual = dst[off..][0..l];
+        memcpy(actual, src[0..l]);
+
+        try std.testing.expectEqualSlices(u8, src[0..l], actual);
+        for (dst[0..off]) |a| try std.testing.expectEqual(v, a);
+        for (dst[off + l ..]) |a| try std.testing.expectEqual(v, a);
+    }
+}
